@@ -1,17 +1,19 @@
 
-"""Genera preguntas clínicas a partir de los documentos seleccionados.
+"""Genera preguntas clínicas desde el CSV producido por el selector.
 
 Qué hace este script:
 - lee el CSV de selección generado por select_documents_for_question_generation.py;
-- abre cada documento JSON del corpus;
+- valida por completo el CSV antes de realizar llamadas al modelo;
+- abre cada documento seleccionado y, si existe, su representación equivalente;
 - extrae su contenido relevante y se lo pasa al modelo LLM;
 - genera preguntas clínicas con su respuesta corta;
-- para cada pregunta añade metadatos útiles: especialidad, tipo de documento,
-  titulo, referencia y categoria.
+- usa ``questions_target`` como objetivo por documento;
+- permite generar desde JSON, Markdown o repartir el objetivo entre ambos;
+- conserva en cada pregunta la especialidad, el tipo y la ruta de la fuente.
 
-La idea es tener un flujo reproducible y portable: las rutas por defecto quedan en
-la carpeta data/ground_truth para poder compartirlas con otra persona sin depender
-de archivos ignorados por git.
+Las selecciones alternativas pueden indicarse con ``--selected-docs``. Las salidas
+predeterminadas se escriben en directorios de ejecución distintos para dry-run y
+generaciones reales, sin sobrescribir archivos existentes.
 
 Uso típico con OpenAI:
     python scripts/ground_truth/question_generation/generate_questions_from_selected_documents.py
@@ -34,11 +36,12 @@ import json
 import os
 import re
 from pathlib import Path
+from tempfile import mkdtemp
 from typing import Any
 from urllib import request
-from tempfile import mkdtemp
-from tqdm import tqdm
 from urllib.error import HTTPError
+
+from tqdm import tqdm
 
 try:
     from dotenv import load_dotenv
@@ -50,8 +53,24 @@ SCRIPT_DIR = Path(__file__).resolve().parent
 REPO_ROOT = SCRIPT_DIR.parents[2]
 FORMATS = {"json": {".json"}, "markdown": {".md", ".markdown"}}
 DEFAULT_RAW_DIR = REPO_ROOT / "data" / "raw"
-
-DEFAULT_OUTPUT = REPO_ROOT / "data" / "ground_truth" / "generated" / "question_generation" / "generated_questions.jsonl"
+DEFAULT_SELECTED_DOCS = (
+    REPO_ROOT
+    / "data"
+    / "ground_truth"
+    / "generated"
+    / "selection"
+    / "selected_documents.csv"
+)
+DEFAULT_OUTPUT = (
+    REPO_ROOT
+    / "data"
+    / "ground_truth"
+    / "generated"
+    / "question_generation"
+    / "generated_questions.jsonl"
+)
+REQUIRED_SELECTION_COLUMNS = {"relative_path", "questions_target"}
+MAX_PROMPT_CHARACTERS = 30_000
 
 load_dotenv(REPO_ROOT / ".env")
 
@@ -94,47 +113,91 @@ def recursive_text_extract(value: Any, max_depth: int = 6, depth: int = 0) -> li
     return []
 
 
-def load_selected_documents(csv_path: Path) -> list[dict[str, str]]:
-    """Lee el CSV con la selección final de documentos."""
+def load_selected_documents(csv_path: Path, raw_dir: Path) -> list[dict[str, Any]]:
+    """Valida y carga el CSV de selección antes de generar preguntas."""
+    csv_path = csv_path.resolve()
+    raw_dir = raw_dir.resolve()
+
+    if not csv_path.is_file():
+        raise ValueError(f"No existe el CSV de selección: {csv_path}")
+    if not raw_dir.is_dir():
+        raise ValueError(f"No existe la raíz del corpus: {raw_dir}")
+
     with csv_path.open("r", encoding="utf-8", newline="") as handle:
         reader = csv.DictReader(handle)
-        rows: list[dict[str, str]] = []
-        for row in reader:
-            if not row.get("relative_path"):
-                continue
-            rows.append({k: (v or "") for k, v in row.items()})
+        headers = set(reader.fieldnames or [])
+        missing_headers = sorted(REQUIRED_SELECTION_COLUMNS - headers)
+        if missing_headers:
+            raise ValueError(
+                "Faltan columnas obligatorias en el CSV: "
+                + ", ".join(missing_headers)
+            )
+
+        rows: list[dict[str, Any]] = []
+        seen_documents: set[tuple[str, str]] = set()
+
+        for line_number, raw_row in enumerate(reader, start=2):
+            row = {
+                key: (value or "").strip()
+                for key, value in raw_row.items()
+                if key is not None
+            }
+
+            relative_path = row["relative_path"]
+            if not relative_path:
+                raise ValueError(f"Línea {line_number}: relative_path está vacío.")
+
+            try:
+                questions_target = int(row["questions_target"])
+            except ValueError as exc:
+                raise ValueError(
+                    f"Línea {line_number}: questions_target debe ser un entero."
+                ) from exc
+            if questions_target < 0:
+                raise ValueError(
+                    f"Línea {line_number}: questions_target no puede ser negativo."
+                )
+
+            candidate = Path(relative_path)
+            file_path = (
+                candidate if candidate.is_absolute() else REPO_ROOT / candidate
+            ).resolve()
+            if not file_path.is_file():
+                raise ValueError(
+                    f"Línea {line_number}: no existe el documento {file_path}."
+                )
+
+            try:
+                corpus_relative = file_path.relative_to(raw_dir)
+            except ValueError as exc:
+                raise ValueError(
+                    f"Línea {line_number}: {file_path} no está dentro de {raw_dir}."
+                ) from exc
+
+            if len(corpus_relative.parts) < 3:
+                raise ValueError(
+                    f"Línea {line_number}: la ruta debe incluir formato, "
+                    "especialidad y nombre de archivo."
+                )
+            fmt, specialty = corpus_relative.parts[:2]
+            if fmt not in FORMATS or file_path.suffix.lower() not in FORMATS[fmt]:
+                raise ValueError(
+                    f"Línea {line_number}: formato no soportado en {file_path}."
+                )
+            relative_name = Path(*corpus_relative.parts[2:]).with_suffix("")
+            document_key = (specialty.casefold(), relative_name.as_posix().casefold())
+            if document_key in seen_documents:
+                raise ValueError(
+                    f"Línea {line_number}: documento lógico duplicado: "
+                    f"{specialty}/{relative_name.as_posix()}."
+                )
+
+            seen_documents.add(document_key)
+            row["questions_target"] = questions_target
+            row["file_path"] = file_path
+            rows.append(row)
+
     return rows
-
-
-def resolve_document_path(relative_path: str) -> Path:
-    """Resuelve la ruta del documento desde la relativa del CSV o desde la raíz del repo."""
-    candidate = Path(relative_path)
-    if candidate.exists():
-        return candidate
-    repo_root = REPO_ROOT
-    repo_candidate = repo_root / candidate
-    if repo_candidate.exists():
-        return repo_candidate
-    return repo_root / relative_path
-
-def discover_documents(raw_dir, doc_format, specialty):
-    formats = [doc_format] if doc_format else FORMATS
-    for name in formats:
-        format_dir = raw_dir / name
-        for folder in sorted(format_dir.glob("*")):
-            if not folder.is_dir() or (specialty and folder.name.casefold() != specialty):
-                continue
-            for path in sorted(folder.rglob("*")):
-                if path.is_file() and path.suffix.lower() in FORMATS[name]:
-                    try:
-                        relative_path = Path(os.path.relpath(path, REPO_ROOT))
-                    except ValueError:  # Windows: el corpus está en otra unidad.
-                        relative_path = path
-                    yield {
-                        "relative_path": relative_path.as_posix(),
-                        "specialty": folder.name,
-                        "format": name,
-                    }
 
 def read_document(path):
     if path.suffix.lower() == ".json":
@@ -258,7 +321,12 @@ def build_prompt(document: dict[str, Any], specialty: str, doc_type: str, max_qu
         or "Documento médico"
     )
     text = build_document_text(document)
-    clean_text = text[:30000]
+    if len(text) > MAX_PROMPT_CHARACTERS:
+        print(
+            "AVISO: el contenido del documento se truncará de "
+            f"{len(text)} a {MAX_PROMPT_CHARACTERS} caracteres para el prompt."
+        )
+    clean_text = text[:MAX_PROMPT_CHARACTERS]
 
     print("\n--- CONTENIDO EXTRAÍDO ---")
     print("Título:", title)
@@ -352,7 +420,6 @@ def call_model(prompt: str, model: str, api_base: str, api_key: str) -> list[dic
             {"role": "system", "content": "Eres un asistente clínico que responde con JSON válido."},
             {"role": "user", "content": prompt},
         ],
-        #"temperature": 0.2,
         "max_completion_tokens": 6000,
     }
     payload = json.dumps(data).encode("utf-8")
@@ -411,6 +478,14 @@ def write_jsonl(path: Path, records: list[dict[str, Any]]) -> None:
         for record in records:
             handle.write(json.dumps(record, ensure_ascii=False) + "\n")
 
+def display_source_path(file_path: Path) -> str:
+    """Devuelve una ruta POSIX relativa al repo cuando sea posible."""
+    try:
+        return file_path.resolve().relative_to(REPO_ROOT).as_posix()
+    except ValueError:
+        return file_path.resolve().as_posix()
+
+
 def build_question_record(row, file_path, question, question_counter):
 
     source_title = normalize_text(
@@ -427,13 +502,28 @@ def build_question_record(row, file_path, question, question_counter):
         ),
         "specialty": row.get("specialty", "unknown"),
         "source_title": source_title,
+        "document_type": row.get("document_type", "unknown"),
+        "source_path": display_source_path(file_path),
     }
 
 def distribute_questions(
     has_markdown: bool,
     has_json: bool,
     max_questions: int,
+    selected_format: str = "both",
 ) -> dict[str, int]:
+
+    if selected_format == "json":
+        return {
+            "markdown": 0,
+            "json": max_questions if has_json else 0,
+        }
+
+    if selected_format == "markdown":
+        return {
+            "markdown": max_questions if has_markdown else 0,
+            "json": 0,
+        }
 
     if has_markdown and has_json:
         md_questions = max_questions // 2
@@ -458,23 +548,17 @@ def distribute_questions(
     raise ValueError("El documento no tiene ningún formato disponible.")
 
 def group_document_pairs(
-    selected_docs: list[dict],
+    selected_docs: list[dict[str, Any]],
     raw_dir: Path,
-) -> list[dict]:
+) -> list[dict[str, Any]]:
     """Agrupa las versiones Markdown y JSON de cada documento."""
 
-    pairs = {}
+    pairs: dict[tuple[str, str], dict[str, Any]] = {}
     raw_dir = raw_dir.resolve()
 
     for row in selected_docs:
 
-        file_path = resolve_document_path(
-            row["relative_path"]
-        ).resolve()
-
-        if not file_path.is_file():
-            print(f"AVISO: no existe {file_path}, se omite.")
-            continue
+        file_path = row["file_path"]
 
         relative = file_path.relative_to(raw_dir)
 
@@ -495,6 +579,7 @@ def group_document_pairs(
                 "specialty": specialty,
                 "document_type": row.get("document_type", ""),
                 "title": row.get("title", ""),
+                "questions_target": row["questions_target"],
                 "relative_name": relative_name,
                 "paths": {},
             }
@@ -526,51 +611,61 @@ def group_document_pairs(
 
     return list(pairs.values())
 
+
+def prepare_output_path(output: Path | None, dry_run: bool) -> Path:
+    """Reserva una ruta de salida diferenciada y comprueba sobrescrituras."""
+    if output is not None:
+        if output.exists() or output.is_symlink():
+            raise ValueError(f"La salida ya existe: {output}")
+        output = output.resolve()
+        output.parent.mkdir(parents=True, exist_ok=True)
+        return output
+
+    output_dir = DEFAULT_OUTPUT.parent
+    output_dir.mkdir(parents=True, exist_ok=True)
+    mode = "dry-run" if dry_run else "real"
+    run_dir = Path(mkdtemp(prefix=f"csv-{mode}-", dir=output_dir))
+    return run_dir / DEFAULT_OUTPUT.name
+
+
 def main() -> None:
     """Punto de entrada principal del generador de preguntas."""
     parser = argparse.ArgumentParser(description="Genera preguntas desde documentos médicos seleccionados.")
-    parser.add_argument("filters", nargs="*", metavar="FILTRO", help="Formato y/o especialidad, en cualquier orden.")
     parser.add_argument("--raw-dir", type=Path, default=DEFAULT_RAW_DIR, help="Raíz del corpus con las carpetas json y markdown.")
-    parser.add_argument("--selected-docs", type=Path, help="CSV con la lista de documentos seleccionados.")
+    parser.add_argument(
+        "--selected-docs",
+        type=Path,
+        default=DEFAULT_SELECTED_DOCS,
+        help="CSV producido por el selector de documentos.",
+    )
     parser.add_argument("--output", type=Path, help="Archivo JSONL de salida con las preguntas generadas.")
-    parser.add_argument("--max-questions-per-doc", type=int, default=3, help="Máximo de preguntas por documento.")
+    parser.add_argument(
+        "--format",
+        choices=("json", "markdown", "both"),
+        default="json",
+        help="Representación usada para generar preguntas (por defecto: json).",
+    )
+    parser.add_argument(
+        "--max-questions-per-doc",
+        type=int,
+        help="Límite opcional por documento; por defecto se respeta questions_target.",
+    )
     parser.add_argument("--model", type=str, default=DEFAULT_MODEL, help="Modelo del endpoint compatible con OpenAI/Ollama.")
     parser.add_argument("--api-base", type=str, default=DEFAULT_API_BASE, help="Base URL del endpoint LLM. Por defecto usa OPENAI_BASE_URL o la API de OpenAI.")
     parser.add_argument("--api-key", type=str, default=DEFAULT_API_KEY, help="API key para el endpoint. Si no se indica, se usa OPENAI_API_KEY.")
     parser.add_argument("--dry-run", action="store_true", help="Genera preguntas de ejemplo sin llamar al modelo.")
-    args = parser.parse_intermixed_args()
-    if args.max_questions_per_doc <= 0:
-        raise ValueError("--max-questions-per-doc debe ser un entero positivo.")
-    if not args.dry_run and not args.api_key:
-        raise ValueError(
-            "No se encontró una API key. Define OPENAI_API_KEY o OPENAI_KEY en el entorno o pasa --api-key."
-        )
-    doc_format = specialty = None
-    for value in args.filters:
-        value = value.casefold()
-        if value in FORMATS and doc_format is None:
-            doc_format = value
-        elif value not in FORMATS and specialty is None:
-            specialty = value
-        else:
-            parser.error("Indica como máximo un formato y una especialidad.")
-    if args.selected_docs and args.filters:
-        parser.error("--selected-docs se usa sin filtros posicionales.")
-    if args.selected_docs:
-        selected_docs = load_selected_documents(args.selected_docs)
-    else:
-        selected_docs = list(
-            discover_documents(
-                args.raw_dir.resolve(),
-                doc_format,
-                specialty
-            )
-        )
+    args = parser.parse_args()
+    if args.max_questions_per_doc is not None and args.max_questions_per_doc <= 0:
+        parser.error("--max-questions-per-doc debe ser un entero positivo.")
+
+    try:
+        selected_docs = load_selected_documents(args.selected_docs, args.raw_dir)
+    except (OSError, UnicodeError, csv.Error, ValueError) as exc:
+        parser.error(str(exc))
 
     if not selected_docs:
-        parser.error("No se encontraron documentos.")
+        parser.error("El CSV de selección no contiene documentos.")
 
-    # Emparejar Markdown y JSON
     document_pairs = group_document_pairs(
         selected_docs,
         args.raw_dir,
@@ -579,16 +674,32 @@ def main() -> None:
     if not document_pairs:
         parser.error("No se encontraron documentos válidos.")
 
-        if args.output and (args.output.exists() or args.output.is_symlink()):
-            parser.error(f"La salida ya existe: {args.output}")
+    try:
+        output_path = prepare_output_path(args.output, args.dry_run)
+    except (OSError, ValueError) as exc:
+        parser.error(str(exc))
 
-    specialty_filter = specialty
+    if not args.dry_run and not args.api_key:
+        parser.error(
+            "No se encontró una API key. Define OPENAI_API_KEY o OPENAI_KEY "
+            "en el entorno o pasa --api-key."
+        )
+
     all_records: list[dict[str, Any]] = []
     processed = 0
+    skipped_zero = 0
+    requested_total = sum(pair["questions_target"] for pair in document_pairs)
+    effective_total = 0
+    capped_total = 0
 
     print(f"\nDocumentos originales encontrados: {len(document_pairs)}")
+    print(f"Modo: {'dry-run' if args.dry_run else 'generación real'}")
+    print(f"Formato: {args.format}")
     print(f"Modelo: {args.model}")
-    print(f"Preguntas por documento: {args.max_questions_per_doc}\n")
+    print(f"Preguntas objetivo del CSV: {requested_total}")
+    if args.max_questions_per_doc is not None:
+        print(f"Límite por documento: {args.max_questions_per_doc}")
+    print()
 
     with tqdm(
         document_pairs,
@@ -604,17 +715,37 @@ def main() -> None:
             doc_type = pair["document_type"] or "unknown"
 
             paths = pair["paths"]
+            requested_for_document = pair["questions_target"]
+            target_for_document = requested_for_document
+            if args.max_questions_per_doc is not None:
+                target_for_document = min(
+                    requested_for_document,
+                    args.max_questions_per_doc,
+                )
+            capped_total += requested_for_document - target_for_document
+            effective_total += target_for_document
 
             progress.set_postfix_str(document_id[:35])
 
-            # Determinar cuántas preguntas generar por formato
+            if target_for_document == 0:
+                skipped_zero += 1
+                continue
+
+            if args.format != "both" and args.format not in paths:
+                tqdm.write(
+                    f"AVISO: {document_id} no tiene formato {args.format}; "
+                    f"no se sustituirá por otra representación."
+                )
+
             distribution = distribute_questions(
                 has_markdown="markdown" in paths,
                 has_json="json" in paths,
-                max_questions=args.max_questions_per_doc,
+                max_questions=target_for_document,
+                selected_format=args.format,
             )
 
             document_processed = False
+            records_before_document = len(all_records)
 
             for fmt, n_questions in distribution.items():
 
@@ -623,7 +754,6 @@ def main() -> None:
 
                 file_path = paths[fmt]
 
-                # Leer documento
                 try:
                     doc = read_document(file_path)
 
@@ -646,7 +776,6 @@ def main() -> None:
                     )
                     continue
 
-                # Preparar metadatos
                 raw_metadata = doc.get("metadata")
                 metadata = (
                     raw_metadata
@@ -682,7 +811,6 @@ def main() -> None:
 
                 document_processed = True
 
-                # Generar preguntas
                 if args.dry_run:
 
                     generated_questions = build_mock_questions(
@@ -713,7 +841,6 @@ def main() -> None:
                         f"{len(generated_questions)} preguntas generadas"
                     )
 
-                # Guardar las preguntas
                 question_counter = len(all_records) + 1
 
                 for q in generated_questions[:n_questions]:
@@ -731,10 +858,9 @@ def main() -> None:
                     if not record["question"] or not record["gold_answer"]:
                         continue
 
-                    # Nuevos metadatos
                     record["document_id"] = document_id
                     record["origin_format"] = fmt
-                    record["available_formats"] = list(paths.keys())
+                    record["available_formats"] = sorted(paths)
 
                     all_records.append(record)
                     question_counter += 1
@@ -742,35 +868,30 @@ def main() -> None:
             if document_processed:
                 processed += 1
 
+            valid_for_document = len(all_records) - records_before_document
+            document_deficit = target_for_document - valid_for_document
+            if document_deficit > 0:
+                tqdm.write(
+                    f"AVISO: {document_id} incorporó {valid_for_document} de "
+                    f"{target_for_document} preguntas válidas "
+                    f"(déficit: {document_deficit})."
+                )
+
             progress.set_postfix(
                 preguntas=len(all_records),
                 refresh=True
             )
 
-    if not processed:
-        parser.error("No se pudo procesar ningún documento.")
-    if args.output is None:
-        output_dir = DEFAULT_OUTPUT.parent
-        output_dir.mkdir(parents=True, exist_ok=True)
-
-        label = "-".join(
-            filter(None, (doc_format, specialty_filter))
-        ) or ("csv" if args.selected_docs else "all")
-
-        label = re.sub(r"[^a-z0-9_-]", "-", label)[:60]
-
-        mode = "-dry-run" if args.dry_run else ""
-
-        run_dir = Path(
-            mkdtemp(prefix=f"{label}{mode}-", dir=output_dir)
-        )
-
-        args.output = run_dir / DEFAULT_OUTPUT.name
-
-    write_jsonl(args.output, all_records)
+    write_jsonl(output_path, all_records)
+    total_deficit = effective_total - len(all_records)
     print(f"Documentos procesados: {processed}")
-    print(f"Preguntas generadas: {len(all_records)}")
-    print(f"Salida técnica: {args.output}")
+    print(f"Documentos omitidos con questions_target=0: {skipped_zero}")
+    print(f"Preguntas objetivo efectivas: {effective_total}")
+    print(f"Preguntas válidas incorporadas: {len(all_records)}")
+    print(f"Déficit total: {total_deficit}")
+    if capped_total:
+        print(f"Preguntas no intentadas por el límite opcional: {capped_total}")
+    print(f"Salida {'dry-run' if args.dry_run else 'real'}: {output_path}")
 
 
 if __name__ == "__main__":
