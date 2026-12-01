@@ -1,5 +1,5 @@
 ################################################################################
-# GROUND_TRUTH_QA.PY
+# MERGE_GROUND_TRUTH.PY
 #
 # Une en un único JSONL las preguntas y respuestas de varias bases de
 # datos, con un identificador por pregunta que indica su origen.
@@ -58,7 +58,7 @@ SMEDQA_FILES = [
     DATA_DIR / "datasets" / "source" / "s-medqa" / "S-MedQA_validation.json",
 ]
 
-DEFAULT_OUTPUT = "datasets/combined/ground_truth_qa.jsonl"
+DEFAULT_OUTPUT = "datasets/combined/ground_truth_MedMCQA_MedQA.jsonl"
 
 
 # ==============================================================================

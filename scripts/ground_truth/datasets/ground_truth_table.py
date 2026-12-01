@@ -1,5 +1,5 @@
 ################################################################################
-# COUNT_GROUND_TRUTH.PY
+# GROUND_TRUTH_TABLE.PY
 #
 # Muestra el número de preguntas por "specialty" y "sub-specialty" de un
 # archivo de ground truth, desglosado por base de datos de origen
@@ -130,7 +130,7 @@ def main():
     # Guardar CSV
     # --------------------------------------------------------------------------
 
-    output_file = DATA_DIR / f"{input_file.stem}_specialties.csv"
+    output_file = input_file.parent / f"{input_file.stem}_specialties.csv"
 
     table.to_csv(output_file, index=False, encoding="utf-8-sig")
 
