@@ -3,8 +3,8 @@
 
 Propósito del script:
 - recorrer la carpeta de documentos fuente en data/raw/json;
-- detectar la especialidad y el tipo de documento de cada JSON;
-- agruparlos en los 4 grandes bloques requeridos por el proyecto;
+- obtener la especialidad de la subcarpeta que contiene cada JSON;
+- detectar el tipo de documento de cada JSON;
 - tomar una muestra aleatoria reproducible con una semilla fija;
 - equilibrar la selección por especialidad y, si procede, por tipo documental.
 
@@ -22,7 +22,7 @@ import argparse
 import csv
 import json
 import random
-import re
+import warnings
 from collections import defaultdict
 from pathlib import Path
 from typing import Any
@@ -34,29 +34,6 @@ def safe_console_text(value: Any) -> str:
     """Convierte a texto ASCII seguro para no romper la consola en Windows."""
     text = str(value)
     return text.encode("ascii", "ignore").decode("ascii")
-
-
-def normalize_specialty(value: Any) -> str:
-    """Normaliza un nombre de especialidad eliminando espacios repetidos."""
-    if value is None:
-        return ""
-    text = str(value).strip()
-    text = re.sub(r"\s+", " ", text)
-    return text
-
-
-def detect_specialty(doc: dict[str, Any]) -> str:
-    """Intenta leer la especialidad desde metadata o desde la raíz del documento."""
-    metadata = doc.get("metadata") if isinstance(doc.get("metadata"), dict) else {}
-    for key in ("specialty", "specialty_name", "category"):
-        value = metadata.get(key)
-        if value:
-            return normalize_specialty(value)
-    for key in ("specialty", "specialty_name", "category"):
-        value = doc.get(key)
-        if value:
-            return normalize_specialty(value)
-    return ""
 
 
 def infer_document_type(doc: dict[str, Any]) -> str:
@@ -79,45 +56,6 @@ def infer_document_type(doc: dict[str, Any]) -> str:
         return "guideline"
 
     return "paper"
-
-
-def load_specialty_map(path: Path | None) -> dict[str, list[str]]:
-    """Carga el JSON que redefine los 4 grupos grandes de especialidad."""
-    if path is None:
-        return {}
-
-    if not path.exists():
-        raise FileNotFoundError(f"No existe el archivo de mapeo de especialidades: {path}")
-
-    with path.open("r", encoding="utf-8") as handle:
-        raw = json.load(handle)
-
-    if not isinstance(raw, dict):
-        raise ValueError(f"El archivo {path} debe contener un JSON con un diccionario por grupo.")
-
-    normalized: dict[str, list[str]] = {}
-    for group, values in raw.items():
-        if isinstance(values, str):
-            normalized[str(group)] = [values]
-        elif isinstance(values, list):
-            normalized[str(group)] = [str(v) for v in values]
-        else:
-            raise ValueError(f"El grupo '{group}' debe ser una lista o string.")
-    return normalized
-
-
-def map_specialty_to_group(specialty: str, specialty_map: dict[str, list[str]]) -> str | None:
-    """Asigna una especialidad concreta a uno de los 4 grupos principales."""
-    if not specialty_map:
-        return specialty
-
-    normalized_specialty = normalize_specialty(specialty).lower()
-    for group_name, values in specialty_map.items():
-        for value in values:
-            normalized_value = normalize_specialty(value).lower()
-            if normalized_value == normalized_specialty or normalized_specialty in normalized_value or normalized_value in normalized_specialty:
-                return group_name
-    return None
 
 
 def allocate_doc_type_counts(doc_type_counts: dict[str, int], target_count: int) -> dict[str, int]:
@@ -194,36 +132,58 @@ def extract_title(doc: dict[str, Any], fallback: str) -> str:
 
 
 def discover_documents(root_dir: Path) -> list[dict[str, Any]]:
-    """Recorre todos los JSON del corpus y devuelve solo los documentos válidos."""
+    """Lee los JSON y toma la especialidad de su subcarpeta inmediata."""
     docs: list[dict[str, Any]] = []
+    root_dir = root_dir.resolve()
+
     if not root_dir.exists():
         raise FileNotFoundError(f"No existe la carpeta de entrada: {root_dir}")
 
-    for json_path in sorted(root_dir.rglob("*.json")):
-        try:
-            with json_path.open("r", encoding="utf-8") as handle:
-                payload = json.load(handle)
-        except (json.JSONDecodeError, OSError):
-            continue
+    try:
+        root_dir.relative_to(REPO_ROOT)
+    except ValueError as error:
+        raise ValueError(
+            f"La carpeta de entrada debe estar dentro del repositorio: {root_dir}"
+        ) from error
 
-        if not isinstance(payload, dict):
-            continue
+    specialty_dirs = sorted(
+        path for path in root_dir.iterdir() if path.is_dir()
+    )
 
-        specialty = detect_specialty(payload)
-        if not specialty:
-            continue
+    for specialty_dir in specialty_dirs:
+        specialty = specialty_dir.name
 
-        docs.append(
-            {
-                "file_path": json_path,
-                "relative_path": json_path.as_posix(),
-                "specialty": specialty,
-                "title": extract_title(payload, json_path.stem),
-                "document_type": infer_document_type(payload),
-                "raw_document_type": str(payload.get("document_type") or "unknown"),
-                "content": payload,
-            }
-        )
+        for json_path in sorted(specialty_dir.glob("*.json")):
+            try:
+                with json_path.open("r", encoding="utf-8") as handle:
+                    payload = json.load(handle)
+            except (json.JSONDecodeError, UnicodeDecodeError, OSError) as error:
+                warnings.warn(
+                    f"Se omite el JSON inválido o inaccesible {json_path}: {error}",
+                    RuntimeWarning,
+                    stacklevel=2,
+                )
+                continue
+
+            if not isinstance(payload, dict):
+                warnings.warn(
+                    f"Se omite el JSON {json_path}: la raíz debe ser un objeto.",
+                    RuntimeWarning,
+                    stacklevel=2,
+                )
+                continue
+
+            docs.append(
+                {
+                    "file_path": json_path,
+                    "relative_path": json_path.relative_to(REPO_ROOT).as_posix(),
+                    "specialty": specialty,
+                    "title": extract_title(payload, json_path.stem),
+                    "document_type": infer_document_type(payload),
+                    "raw_document_type": str(payload.get("document_type") or "unknown"),
+                    "content": payload,
+                }
+            )
 
     return docs
 
@@ -232,32 +192,28 @@ def build_selection(
     documents: list[dict[str, Any]],
     docs_per_specialty: int,
     seed: int,
-    specialty_map: dict[str, list[str]] | None = None,
     balance_document_types: bool = True,
 ) -> list[dict[str, Any]]:
     """Agrupa por especialidad y escoge la muestra final con una semilla reproducible."""
-    grouped: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    by_specialty: dict[str, list[dict[str, Any]]] = defaultdict(list)
     for doc in documents:
-        specialty = doc["specialty"]
-        group_name = map_specialty_to_group(specialty, specialty_map) if specialty_map else specialty
-        if specialty_map is not None and group_name is None:
-            continue
-        final_group = group_name or specialty
-        grouped[final_group].append(doc)
-        doc["selection_group"] = final_group
+        by_specialty[doc["specialty"]].append(doc)
 
     selected: list[dict[str, Any]] = []
     rng = random.Random(seed)
 
-    for group_name in sorted(grouped):
-        items = grouped[group_name]
+    for specialty in sorted(by_specialty):
+        items = by_specialty[specialty]
         allowed = min(docs_per_specialty, len(items))
         if allowed <= 0:
             continue
         chosen = pick_documents_for_bucket(items, allowed, rng, balance_document_types=balance_document_types)
         selected.extend(chosen)
 
-    return sorted(selected, key=lambda item: (item["selection_group"], item["specialty"], str(item["relative_path"])))
+    return sorted(
+        selected,
+        key=lambda item: (item["specialty"], str(item["relative_path"])),
+    )
 
 
 def write_csv(output_path: Path, selected: list[dict[str, Any]], total_questions: int, seed: int) -> None:
@@ -297,11 +253,10 @@ def write_csv(output_path: Path, selected: list[dict[str, Any]], total_questions
 
 
 def write_manifest(output_path: Path, docs_per_specialty: int, seed: int, total_questions: int, selected: list[dict[str, Any]]) -> None:
-    """Guarda una vista resumida de la muestra con las cantidades por grupo."""
-    grouped: dict[str, int] = defaultdict(int)
+    """Guarda una vista resumida de la muestra con las cantidades por especialidad."""
+    specialties: dict[str, int] = defaultdict(int)
     for doc in selected:
-        group_name = doc.get("selection_group") or doc["specialty"]
-        grouped[group_name] += 1
+        specialties[doc["specialty"]] += 1
 
     manifest = {
         "selection_strategy": "equal_per_specialty_random_sample",
@@ -310,10 +265,9 @@ def write_manifest(output_path: Path, docs_per_specialty: int, seed: int, total_
         "selected_documents_count": len(selected),
         "question_total_target": total_questions,
         "questions_per_document_target": round(total_questions / len(selected)) if selected else 0,
-        "specialties_selected": dict(sorted(grouped.items())),
+        "specialties_selected": dict(sorted(specialties.items())),
         "documents": [
             {
-                "group": doc.get("selection_group") or doc["specialty"],
                 "specialty": doc["specialty"],
                 "title": doc["title"],
                 "document_type": doc["document_type"],
@@ -334,20 +288,19 @@ def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Selecciona documentos aleatorios equilibrando por especialidad y tipo documental.")
     parser.add_argument("--input-dir", type=Path, default=REPO_ROOT / "data" / "raw" / "json", help="Carpeta con los JSON fuente.")
     parser.add_argument("--output-dir", type=Path, default=REPO_ROOT / "data" / "ground_truth" / "generated" / "selection", help="Carpeta para guardar los resultados.")
-    parser.add_argument("--docs-per-specialty", type=int, default=5, help="Documentos a tomar por especialidad/grupo, si existen suficientes.")
+    parser.add_argument("--docs-per-specialty", type=int, default=5, help="Documentos a tomar por especialidad, si existen suficientes.")
     parser.add_argument("--question-total", type=int, default=200, help="Número total de preguntas a generar sobre la muestra final.")
     parser.add_argument("--seed", type=int, default=42, help="Semilla para la reproducción del muestreo aleatorio.")
     parser.add_argument(
-        "--specialty-map-file",
-        type=Path,
-        default=REPO_ROOT / "data" / "ground_truth" / "metadata" / "four_specialty_groups.json",
-        help="JSON con los 4 grupos de especialidad a usar.",
+        "--overwrite",
+        action="store_true",
+        help="Permite sobrescribir el CSV y el manifiesto si ya existen.",
     )
     parser.add_argument(
         "--balance-document-types",
         action="store_true",
         default=True,
-        help="Equilibra también el número de guideline, paper y ficha técnica dentro de cada grupo cuando sea posible.",
+        help="Equilibra también el número de guideline, paper y ficha técnica dentro de cada especialidad cuando sea posible.",
     )
     parser.add_argument(
         "--no-balance-document-types",
@@ -364,11 +317,17 @@ def main() -> None:
 
     if args.docs_per_specialty <= 0:
         raise ValueError("--docs-per-specialty debe ser un entero positivo.")
+    if args.question_total <= 0:
+        raise ValueError("--question-total debe ser un entero positivo.")
 
-    specialty_map = load_specialty_map(args.specialty_map_file) if args.specialty_map_file else None
-
-    if specialty_map and not any(specialty_map.values()):
-        raise ValueError("El archivo de mapeo de especialidades está vacío.")
+    csv_path = args.output_dir / "selected_documents.csv"
+    manifest_path = args.output_dir / "selection_manifest.json"
+    existing_outputs = [path for path in (csv_path, manifest_path) if path.exists()]
+    if existing_outputs and not args.overwrite:
+        paths = ", ".join(str(path) for path in existing_outputs)
+        raise FileExistsError(
+            f"Ya existen archivos de salida: {paths}. Usa --overwrite para reemplazarlos."
+        )
 
     documents = discover_documents(args.input_dir)
     if not documents:
@@ -378,24 +337,21 @@ def main() -> None:
         documents,
         args.docs_per_specialty,
         args.seed,
-        specialty_map=specialty_map,
         balance_document_types=args.balance_document_types,
     )
     if not selected:
         raise RuntimeError("La selección final está vacía.")
 
     args.output_dir.mkdir(parents=True, exist_ok=True)
-    csv_path = args.output_dir / "selected_documents.csv"
-    manifest_path = args.output_dir / "selection_manifest.json"
 
     write_csv(csv_path, selected, args.question_total, args.seed)
     write_manifest(manifest_path, args.docs_per_specialty, args.seed, args.question_total, selected)
 
     print(f"Documentos encontrados: {len(documents)}")
     print(f"Especialidades detectadas: {len({d['specialty'] for d in documents})}")
-    print(f"Grupos usados: {len({d.get('selection_group') or d['specialty'] for d in selected})}")
+    print(f"Especialidades usadas: {len({d['specialty'] for d in selected})}")
     print(f"Documentos seleccionados: {len(selected)}")
-    print(f"Documentos por grupo: {args.docs_per_specialty}")
+    print(f"Documentos por especialidad: {args.docs_per_specialty}")
     print(f"Preguntas objetivo: {args.question_total}")
     print(f"Preguntas aprox. por documento: {round(args.question_total / len(selected))}")
     print(f"CSV: {csv_path}")
