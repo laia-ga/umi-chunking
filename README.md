@@ -1,182 +1,165 @@
 # Ground truth para evaluación RAG
 
-Este repositorio contiene los datos, scripts y experimentos utilizados para
-construir un ground truth médico y evaluar la recuperación de documentos JSON.
-El ground truth sigue siendo experimental: las distintas versiones se
-conservan para poder comparar cómo se construyeron y no deben interpretarse
-como un benchmark final validado.
+Esta rama conserva la evolución experimental del ground truth médico utilizado
+para comparar chunking y retrieval sobre documentos JSON y Markdown. Su objetivo
+es reproducir experimentos anteriores y facilitar otros nuevos; no representa un
+pipeline único ni un benchmark clínicamente validado.
 
-## Cómo evolucionó el ground truth
+La herramienta mantenida activamente es la generación de preguntas a partir del
+corpus propio. Los demás datasets, scripts y configuraciones se conservan sobre
+todo por su valor experimental. La cronología y sus limitaciones se explican en
+[Evolución experimental del ground truth](docs/ground_truth_experiments.md).
 
-1. **`early_qa/`**: preguntas generadas por IA para los cuatro tipos de
-   documentos. En una muestra de 1.500 preguntas se observó que algunas
-   incluían la respuesta dentro de la propia pregunta; se conserva como
-   antecedente, no como ground truth recomendado.
-2. **Datasets de preguntas**: se descargaron MedMCQA, MedQA y S-MedQA y se
-   prepararon conjuntos con especialidad. Los archivos fuente y el conjunto
-   combinado están en `data/ground_truth/datasets/`.
-3. **Filtrado por especialidad**:
-   `scripts/ground_truth/filtering/filter_ground_truth.py` selecciona preguntas
-   según las combinaciones de especialidad y subespecialidad del CSV de
-   categorías. `ground_truth_filtered.jsonl` contiene 10.548 preguntas y es el
-   ground truth de referencia para retrieval.
-4. **Selección por retrieval**: se usaron chunking JSON, embeddings BGE y
-   retrieval para puntuar las preguntas filtradas. `4n_questions.jsonl`
-   conserva 1.000 preguntas con mayor score para cada una de las cuatro
-   categorías (4.000 en total).
-5. **Curación por categoría**: `397_questions.jsonl` contiene una selección
-   posterior de 397 preguntas por categoría (1.588 en total).
-6. **Limpieza de preguntas**:
-   `scripts/ground_truth/filtering/clean_questions.py` se aplicó a
-   `397_questions.jsonl` para retirar preguntas de tipo except/false/
-   all-of-the-above, casi duplicados y grupos con respuestas contradictorias.
-   El resultado `clean_questions.jsonl` contiene 1.269 preguntas;
-   `clean_questions_200.jsonl` es una muestra equilibrada de 200
-   (50 por categoría).
-7. **Preguntas generadas desde documentos**: se selecciona una muestra
-   reproducible de documentos JSON y se generan preguntas con un modelo
-   compatible con la API de OpenAI. Esta prueba dio mejores resultados que
-   los conjuntos anteriores y apunta a que la calidad/cobertura del ground
-   truth era un factor importante. Sigue siendo una prueba exploratoria; aún
-   faltan más experimentos y validación de las preguntas generadas.
+## Instalación
 
-## Estructura
+Desde la raíz del repositorio:
+
+```bash
+python -m pip install -r requirements.txt
+```
+
+Además de las dependencias de [requirements.txt](requirements.txt), algunas
+operaciones requieren servicios o recursos externos:
+
+- un endpoint compatible con la API de OpenAI para generar preguntas reales;
+- acceso a Hugging Face, o una caché local, para descargar los modelos;
+- un servidor Qdrant accesible con los datos de
+  [indexing_config.json](configs/indexing_config.json);
+- CPU o GPU suficiente para generar embeddings. La GPU es opcional.
+
+La generación real usa `OPENAI_API_KEY`; `OPENAI_BASE_URL` y `OPENAI_MODEL`
+permiten cambiar el endpoint y el modelo.
+
+## Estructura principal
 
 ```text
-data/ground_truth/
-  datasets/
-    source/                 # MedMCQA, MedQA (no usado) y S-MedQA
-    combined/               # conjunto combinado y tabla de especialidades
-  experiments/
-    early_qa/               # primeras preguntas generadas por IA
-    retrieval_selection/    # 4n_questions.jsonl
-    curated/                # ground_truth_filtered.jsonl y 397_questions.jsonl
-    cleaned/                # clean_questions.jsonl y su muestra de 200 preguntas
-  generated/
-    selection/              # documentos elegidos y manifiesto de selección
-    question_generation/    # preguntas generadas y exportación compartible
-  metadata/                 # categorías y grupos de especialidades
-
-scripts/
-  ground_truth/
-    datasets/                 # combinar, descargar e inspeccionar datasets
-    filtering/                # filtrar y limpiar preguntas
-    question_generation/      # seleccionar documentos y generar preguntas
-  run_indexing.py            # normalización, embeddings e indexación en Qdrant
-  run_retrieval.py           # recuperación de chunks para las preguntas
-
 chunking/                    # chunking jerárquico de documentos JSON
 configs/                     # configuración de chunking, indexación y retrieval
-data/raw/json/               # documentos fuente usados por chunking y generación
-output/                      # resultados locales; no es fuente de ground truth
+docs/                        # evolución y limitaciones de los experimentos
+data/raw/                    # corpus JSON y Markdown
+data/ground_truth/
+  datasets/                  # datasets médicos externos
+  experiments/               # experimentos históricos
+  generated/                 # selección y preguntas generadas desde el corpus
+  metadata/                  # categorías históricas de especialidad
+scripts/
+  ground_truth/              # selección, generación y utilidades históricas
+  run_indexing.py
+  run_retrieval.py
+output/                      # chunks, índices y resultados locales no versionados
 ```
 
-Los resultados de ejecución se escriben en `output/`. Los datasets y snapshots
-de `data/ground_truth/` son los artefactos versionados para los experimentos.
+Los comandos siguientes se ejecutan desde la raíz del repositorio.
 
-## Scripts de ground truth
+## Selección y generación de preguntas
 
-Todos se ejecutan desde la raíz del repositorio:
+### Seleccionar documentos
 
-- MedQA está descargado, pero no se incorporó al ground truth: se consideró
-  redundante porque S-MedQA ya se basa en MedQA y añade clasificación por
-  especialidad.
-- `scripts/ground_truth/datasets/merge_ground_truth.py`: combina los splits
-  disponibles con respuestas de MedMCQA y S-MedQA en JSONL (MedMCQA dev y S-MedQA
-  test/validation).
-- `scripts/ground_truth/datasets/ground_truth_table.py`: cuenta preguntas por
-  especialidad y subespecialidad y guarda un CSV junto al JSONL. Por ejemplo:
-  `python scripts/ground_truth/datasets/ground_truth_table.py experiments/curated/397_questions.jsonl`.
-- `scripts/ground_truth/filtering/select_top_retrieval_by_category.py`:
-  selecciona el mismo número de preguntas para cada una de las cuatro
-  categorías, priorizando mayor score de retrieval. Requiere `--retrieval`,
-  `--categories` y `--output`; el umbral predeterminado es `0.60`.
-- `scripts/ground_truth/filtering/filter_ground_truth.py`: filtra preguntas
-  por las combinaciones de especialidad/subespecialidad en el CSV de categorías.
-- `scripts/ground_truth/filtering/clean_questions.py`: limpia preguntas del
-  conjunto curado, eliminando preguntas no respondibles sin opciones, casi
-  duplicados y preguntas con respuestas contradictorias.
-- `scripts/ground_truth/question_generation/select_documents_for_question_generation.py`:
-  selecciona documentos de forma reproducible. Por defecto utiliza cinco
-  documentos por grupo, semilla `42` y el mapa de cuatro grupos de `metadata/`.
-- `scripts/ground_truth/question_generation/generate_questions_from_selected_documents.py`:
-  genera preguntas a partir de la selección. Usa como máximo diez preguntas por
-  documento de forma predeterminada.
-- `scripts/ground_truth/datasets/info_medmcqa.py`,
-  `scripts/ground_truth/datasets/specialty.py` y
-  `scripts/ground_truth/datasets/download_medqa.py`: utilidades para inspeccionar
-  o descargar los datasets fuente.
+El selector recorre las subcarpetas inmediatas de `data/raw/json/`. El nombre de
+cada carpeta es la única fuente de verdad para la especialidad. La selección es
+reproducible, se equilibra por tipo documental cuando es posible y distribuye el
+objetivo total entre los documentos mediante la columna `questions_target`.
 
-Ejemplos:
+Los valores predeterminados son cinco documentos por especialidad, 200 preguntas
+y semilla `42`. Para crear una selección de trabajo sin sobrescribir la histórica:
 
 ```bash
-python scripts/ground_truth/datasets/merge_ground_truth.py
-python scripts/ground_truth/filtering/filter_ground_truth.py
-python scripts/ground_truth/filtering/select_top_retrieval_by_category.py \
-  --retrieval output/retrieval/COLECCION/retrieval_bge_m3.json \
-  --categories data/ground_truth/metadata/ground_truth_categories.csv \
-  --output data/ground_truth/experiments/retrieval_selection/4n_questions.jsonl
-python scripts/ground_truth/filtering/clean_questions.py \
-  --input data/ground_truth/experiments/curated/397_questions.jsonl \
-  --output data/ground_truth/experiments/cleaned/clean_questions.jsonl
+python scripts/ground_truth/question_generation/select_documents_for_question_generation.py --output-dir output/ground_truth_selection
 ```
 
-### Regenerar preguntas desde documentos
+El resultado contiene `selected_documents.csv` y `selection_manifest.json`. La
+salida predeterminada es `data/ground_truth/generated/selection/`; si sus archivos
+ya existen, el script se detiene salvo que se indique explícitamente
+`--overwrite`.
 
-La selección guarda el CSV y el manifiesto en
-`data/ground_truth/generated/selection/`:
+### Generar preguntas
+
+El generador consume exclusivamente un CSV de selección. Por defecto utiliza
+`data/ground_truth/generated/selection/selected_documents.csv`, que conserva la
+muestra histórica de 20 guidelines. Ejecutar el selector actual permite crear
+una muestra nueva equilibrada por tipos documentales cuando el corpus lo permite;
+se puede pasar al generador mediante `--selected-docs`. Cada fila debe incluir
+`relative_path` y un `questions_target` entero no negativo.
+
+Prueba sin llamadas al modelo:
 
 ```bash
-python scripts/ground_truth/question_generation/select_documents_for_question_generation.py \
-  --docs-per-specialty 5 \
-  --question-total 200 \
-  --seed 42
+python scripts/ground_truth/question_generation/generate_questions_from_selected_documents.py --format json --dry-run --output output/question_generation/dry_run.jsonl
 ```
 
-Probar el flujo sin invocar un modelo:
+Generación real con una selección alternativa:
 
 ```bash
-python scripts/ground_truth/question_generation/generate_questions_from_selected_documents.py \
-  --dry-run \
-  --output output/ground_truth_dry_run/generated.jsonl \
-  --shareable-output output/ground_truth_dry_run/shareable.jsonl
+python scripts/ground_truth/question_generation/generate_questions_from_selected_documents.py --selected-docs output/ground_truth_selection/selected_documents.csv --format json --output output/question_generation/generated_questions.jsonl
 ```
 
-Para generar preguntas reales, configura `OPENAI_API_KEY` (y, opcionalmente,
-`OPENAI_BASE_URL` y `OPENAI_MODEL`) en el entorno y ejecuta:
+`--format` admite `json`, `markdown` y `both`; el valor predeterminado es
+`json`. El objetivo corresponde al documento lógico: con `both` se reparte entre
+las representaciones disponibles. Si falta el formato solicitado, el script
+avisa y contabiliza el déficit sin sustituirlo. `--max-questions-per-doc` aplica
+un límite opcional; si se omite, se respeta `questions_target`.
 
-```bash
-python scripts/ground_truth/question_generation/generate_questions_from_selected_documents.py
-```
-
-Las salidas predeterminadas están en
-`data/ground_truth/generated/question_generation/`. Se pueden cambiar con
-`--output` y `--shareable-output`.
+Las salidas explícitas no se sobrescriben. Si se omite `--output`, se crea una
+subcarpeta distinta para cada ejecución bajo
+`data/ground_truth/generated/question_generation/`, diferenciando `dry-run` de
+generaciones reales.
 
 ## Chunking, indexación y retrieval
 
-Esta rama procesa documentos **JSON** de `data/raw/json/`; no incluye el
-pipeline de chunking Markdown ni la evaluación automática de respuestas.
-El chunker jerárquico detecta el tipo de documento (paper, guideline o ficha
-técnica) y aplica su plan JSON correspondiente.
+Esta rama ejecuta chunking jerárquico únicamente sobre `data/raw/json/`. El valor
+`chunk_fold` compartido por chunking e indexación es `bge_m3_512_8192`.
 
 ```bash
-python -m chunking.run_JSON
-python scripts/run_indexing.py --help
-python scripts/run_retrieval.py --help
+python -m chunking.run_JSON --workers 4
 ```
 
-El chunking y sus métricas se guardan bajo `output/chunking/`. La indexación
-lee el `chunk_fold` de `configs/indexing_config.json`, calcula embeddings y
-usa Qdrant. Los ground truths que consume cada retrieval se indican en
-`configs/retrieval*.json`; el general apunta a
-`data/ground_truth/experiments/curated/ground_truth_filtered.jsonl`.
+`--workers` controla los documentos procesados en paralelo y utiliza `1` por
+defecto. Los chunks se guardan en
+`output/chunking/bge_m3_512_8192/json/chunk_results/`; las métricas y el resumen
+se escriben junto a ellos. El proceso reutiliza su caché salvo con `--no-cache`.
+Si cambia o se elimina un documento del corpus, sus archivos de chunks antiguos
+pueden permanecer en la carpeta de salida: el chunker no limpia artefactos que ya
+no corresponden al corpus actual.
 
-## Notas
+La indexación normaliza los chunks, calcula embeddings e inserta los vectores en
+Qdrant:
 
-- Los comandos con rutas relativas se deben ejecutar desde la raíz del repo.
-- La selección aleatoria es reproducible con `--seed`; la generación mediante
-  LLM puede variar entre ejecuciones.
-- No se ha concluido que los resultados de retrieval midan únicamente el
-  sistema RAG: la calidad, cobertura y respondibilidad de las preguntas también
-  influyen y siguen pendientes de validación.
+```bash
+python scripts/run_indexing.py
+```
+
+[indexing_config.json](configs/indexing_config.json) centraliza `chunk_fold`, el
+modelo `BAAI/bge-m3`, la normalización de embeddings, la colección de Qdrant y
+los parámetros de indexación. La ejecución completa elimina y recrea la colección
+configurada antes de insertar los puntos. `--normalize-only` evita la indexación;
+`--index-only` reutiliza el JSONL normalizado existente.
+
+El retrieval general se ejecuta con:
+
+```bash
+python scripts/run_retrieval.py retrieval_config.json --workers 4 --batch-size 16
+```
+
+El primer argumento selecciona uno de los JSON de `configs/`. Retrieval usa el
+modelo y `normalize_embeddings` de [indexing_config.json](configs/indexing_config.json),
+elige CPU o GPU automáticamente y conserva en la salida todos los metadatos de
+las preguntas. Los filtros aplicados se registran aparte como
+`retrieval_document_type` y `retrieval_format`.
+
+Los resultados se guardan bajo `output/retrieval/<colección>/` con el modelo, el
+tipo documental cuando procede, el dataset y `top_k` en el nombre. Con la
+configuración general actual, el nombre es
+`retrieval_bge_m3_ground_truth_filtered_top_k_1.json`.
+
+[retrieval_config.json](configs/retrieval_config.json) es la configuración
+general. Las configuraciones específicas de ficha técnica, guideline y paper se
+conservan para reproducir los primeros experimentos y pueden referirse a
+estrategias históricas que esta rama ya no genera.
+
+## Notas de reproducibilidad
+
+- Las rutas relativas presuponen que los comandos se ejecutan desde la raíz.
+- La selección es reproducible con `--seed`; las respuestas de un modelo pueden
+  variar entre ejecuciones.
+- Los artefactos de `data/ground_truth/` no deben sobrescribirse para lanzar una
+  prueba nueva; utilice `output/` o una ruta explícita distinta.

@@ -1,0 +1,18 @@
+# Procesamiento de datos y chunking
+numpy
+pandas
+psutil
+pydantic
+transformers
+sentencepiece
+
+# Embeddings, indexación y retrieval
+torch
+sentence-transformers
+langchain-huggingface
+qdrant-client
+
+# Datasets y generación de preguntas
+datasets
+python-dotenv
+tqdm
