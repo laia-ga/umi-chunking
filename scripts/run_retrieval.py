@@ -121,13 +121,7 @@ def load_queries(
                     "no contiene el campo 'question_id'."
                 )
 
-            queries.append(
-                {
-                    "question_id": item["question_id"],
-                    "question": item["question"],
-                    "gold_answer": item["gold_answer"],
-                }
-            )
+            queries.append(dict(item))
 
     return queries
 
@@ -145,7 +139,7 @@ def load_queries(
 # .json
 
 def create_output_file(
-    retrieval_config: Dict[str, Any],
+    indexing_config: Dict[str, Any],
     retrieval_params: Dict[str, Any],
     collection_name: str,
 ) -> Path:
@@ -156,7 +150,7 @@ def create_output_file(
     """
 
     # Modelo de embeddings
-    model_name = retrieval_config["embeddings"]["model_name"]
+    model_name = indexing_config["embeddings"]["model_name"]
 
     # Quedarnos solo con el nombre final del modelo
     # Ejemplo: "BAAI/bge-m3" -> "bge_m3"
@@ -168,25 +162,6 @@ def create_output_file(
         model_name,
     ]
 
-    # # Formato
-    # format = retrieval_params.get(
-    #     "format"
-    # )
-
-    # if format is not None:
-    #     parts.append(format.upper())
-
-    # # Estrategias
-    # strategies = retrieval_params.get(
-    #     "strategies"
-    # )
-
-    # if strategies is not None:
-    #     if isinstance(strategies, list):
-    #         parts.extend(strategies)
-    #     else:
-    #         parts.append(strategies)
-
     # Tipo de documento
     document_type = retrieval_params.get(
         "document_type"
@@ -194,6 +169,14 @@ def create_output_file(
 
     if document_type is not None:
         parts.append(document_type)
+
+    dataset_name = Path(
+        retrieval_params["ground_truth_file"]
+    ).stem
+    parts.extend([
+        dataset_name,
+        f"top_k_{retrieval_params['top_k']}",
+    ])
 
     filename = "_".join(parts) + ".json"
 
@@ -231,7 +214,7 @@ def save_results(
 # ============================================================
 
 def create_embeddings(
-    retrieval_config: Dict[str, Any],
+    indexing_config: Dict[str, Any],
     batch_size: int,
 ) -> HuggingFaceEmbeddings:
 
@@ -240,7 +223,7 @@ def create_embeddings(
     durante la indexación.
     """
 
-    embeddings_config = retrieval_config["embeddings"]
+    embeddings_config = indexing_config["embeddings"]
 
     device = (
         "cuda:0"
@@ -383,13 +366,9 @@ def retrieve_question(
 ) -> Dict[str, Any]:
     """Ejecuta todas las consultas de una pregunta y conserva su estructura."""
 
-    result = {
-        "question_id": query_item["question_id"],
-        "question": query_item["question"],
-        "gold_answer": query_item["gold_answer"],
-        "document_type": document_type,
-        "format": format,
-    }
+    result = dict(query_item)
+    result["retrieval_document_type"] = document_type
+    result["retrieval_format"] = format
 
     if strategies is None:
         hits = retrieve_chunks(
@@ -563,7 +542,7 @@ def main() -> None:
     )
 
     output_file = create_output_file(
-        retrieval_config=retrieval_config,
+        indexing_config=indexing_config,
         retrieval_params=retrieval_params,
         collection_name=collection_name,
     )
@@ -631,7 +610,7 @@ def main() -> None:
 
     start_time = time.perf_counter()
     embeddings = create_embeddings(
-        retrieval_config,
+        indexing_config,
         batch_size=args.batch_size,
     )
 
@@ -647,7 +626,7 @@ def main() -> None:
     # 5. Ejecutar retrieval
     # --------------------------------------------------------
 
-    model_name = retrieval_config["embeddings"]["model_name"]
+    model_name = indexing_config["embeddings"]["model_name"]
     is_e5 = model_name.startswith("intfloat/multilingual-e5")
 
     query_vectors: List[List[float]] = []
