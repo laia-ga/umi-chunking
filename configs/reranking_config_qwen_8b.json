@@ -4,8 +4,8 @@
     "output": "output/retrieval/reranking/qwen_8b.json",
     "model": "Qwen/Qwen3-Reranker-8B",
     "device": "auto",
-    "batch_size": 2,
-    "max_length": 8192,
+    "batch_size": 4,
+    "max_length": 1024,
     "candidate_k": 20,
     "output_k": [3, 5, 7, 10]
   }

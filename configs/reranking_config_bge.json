@@ -4,8 +4,8 @@
     "output": "output/retrieval/reranking/bge.json",
     "model": "BAAI/bge-reranker-v2-m3",
     "device": "auto",
-    "batch_size": 2,
-    "max_length": 8192,
+    "batch_size": 4,
+    "max_length": 1024,
     "candidate_k": 20,
     "output_k": [3, 5, 7, 10]
   }
