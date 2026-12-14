@@ -54,7 +54,7 @@ FILES = {
     ),
     "Qwen3 8B": (
         "reranking_qwen_8b/"
-        "local_judge_qwen_8_c20_top10.csv"
+        "local_judge_qwen_8b_c20_top10.csv"
     ),
 }
 
