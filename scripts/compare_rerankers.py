@@ -17,7 +17,7 @@ INPUT_DIR = PROJECT_ROOT / 'output' / 'judge'
 OUTPUT_DIR = PROJECT_ROOT / 'output' / 'graphics' / 'reranking'
 BASELINE = 'Dense (baseline)'
 FILES = {
-    BASELINE: 'hybrid_retrieval/qwen_uro_JSON_dense/local_judge_qwen3_embedding_4b_dense_top30_urology.csv',
+    BASELINE: 'qwen_uro_JSON_dense/local_judge_qwen3_embedding_4b_dense_top30_urology.csv',
     'GTE Alibaba': 'reranking_alibaba/local_judge_alibaba_c20_top10.csv',
     'BGE v2 M3': 'reranking_bge/local_judge_bge_c20_top10.csv',
     'Qwen3 0.6B': 'reranking_qwen_0_6b/local_judge_qwen_0_6_c20_top10.csv',
